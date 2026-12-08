@@ -27,12 +27,12 @@ def load_messages() -> list:
     except (json.JSONDecodeError, OSError):
         return []
 
-def save_message(user_id: int, username: str, text: str):
+def save_message(user_id: int, username: str, file_id: str):
     messages = load_messages()
     messages.append({
         "user_id": user_id,
         "username": username,
-        "text": text,
+        "file_id": file_id,
     })
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(messages, f, ensure_ascii=False, indent=2)
