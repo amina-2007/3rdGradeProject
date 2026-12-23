@@ -6,6 +6,7 @@ __pycache__/
 
 tracks.json
 messages.json
+library.json
 
 .idea/
 .vscode/
