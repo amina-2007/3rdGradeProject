@@ -1,0 +1,12 @@
+config.py
+
+.venv/
+__pycache__/
+*.pyc
+
+tracks.json
+messages.json
+library.json
+
+.idea/
+.vscode/
