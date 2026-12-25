@@ -1,11 +1,20 @@
+# ====================================================================
+#  models.py — таблицы базы данных
+#
+#  Один класс = одна таблица, одно поле = одна колонка.
+#  Связи между таблицами:
+#    User ─┬─ Track ──── TrackArtist ──── Artist
+#          └─ Collection ── CollectionTrack ── Track
+# ====================================================================
+
 from datetime import datetime
 
 from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from database import Base
-# здесь модели то есть классы то есть то что будем сохранять в бд
 
+# Пользователь бота. id = его telegram id
 class User(Base):
     __tablename__ = "users"
 
@@ -14,6 +23,9 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
+# Трек в библиотеке. Сам файл хранится на серверах Telegram, у нас только его id:
+# file_id — чтобы отправить файл обратно, file_unique_id — чтобы не сохранить дважды.
+# performer — тег исполнителя как есть, lyrics — текст песни
 class Track(Base):
     __tablename__ = "tracks"
 
@@ -31,7 +43,7 @@ class Track(Base):
     added_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
-# исполнители создаются автоматически из тегов треков
+# Исполнитель. Создаётся автоматически из тегов, у каждого пользователя свои
 class Artist(Base):
     __tablename__ = "artists"
 
@@ -41,7 +53,7 @@ class Artist(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
-# связь "исполнитель участвует в треке" (у трека их может быть несколько)
+# Связка "трек ↔ исполнитель". У трека может быть много исполнителей и наоборот
 class TrackArtist(Base):
     __tablename__ = "track_artists"
 
@@ -49,7 +61,7 @@ class TrackArtist(Base):
     artist_id: Mapped[int] = mapped_column(Integer, ForeignKey("artists.id"), primary_key=True, index=True)
 
 
-# альбом или плейлист (одна таблица, различаются полем kind)
+# Альбом или плейлист: одна таблица, различаются полем kind
 class Collection(Base):
     __tablename__ = "collections"
 
@@ -60,7 +72,8 @@ class Collection(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
-# связь "трек лежит в коллекции". Трек хранится один раз, а здесь только ссылки.
+# Связка "трек лежит в коллекции". Трек хранится один раз, здесь только ссылки.
+# position — порядковый номер внутри коллекции
 class CollectionTrack(Base):
     __tablename__ = "collection_tracks"
 
@@ -69,6 +82,7 @@ class CollectionTrack(Base):
     position: Mapped[int] = mapped_column(Integer)
 
 
+# Избранное. Таблица готова, но кнопок в боте пока нет
 class Favorite(Base):
     __tablename__ = "favorites"
 
