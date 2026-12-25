@@ -1,12 +1,18 @@
 import asyncio
+import re
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from models import Artist, Collection, CollectionTrack, Favorite, Track, User
+from models import Artist, Collection, CollectionTrack, Favorite, Track, TrackArtist, User
 
 _artist_lock = asyncio.Lock()
+
+# чем разделяются исполнители в теге. "&" специально не режем (Simon & Garfunkel)
+_SPLIT_RE = re.compile(r"\s*(?:[,;]|[(\[]?\b(?:feat|ft)\b\.?|\bfeaturing\b)\s*", re.IGNORECASE)
+# "(feat. X)" в названии трека
+_TITLE_FEAT_RE = re.compile(r"[(\[]\s*(?:feat\.?|ft\.?|featuring)\s+([^)\]]+)[)\]]", re.IGNORECASE)
 
 # юзеры
 
@@ -36,21 +42,21 @@ async def add_track(
     result = await session.execute(
         select(Track).where(Track.user_id == user_id, Track.file_unique_id == file_unique_id)
     )
-    existing = result.scalars().first()
-    if existing is not None:
-        return existing
+    track = result.scalars().first()
+    if track is None:
+        track = Track(
+            user_id=user_id,
+            title=title,
+            performer=performer,
+            duration=duration,
+            file_id=file_id,
+            file_unique_id=file_unique_id,
+        )
+        session.add(track)
+        await session.commit()
+        await session.refresh(track)
 
-    track = Track(
-        user_id=user_id,
-        title=title,
-        performer=performer,
-        duration=duration,
-        file_id=file_id,
-        file_unique_id=file_unique_id,
-    )
-    session.add(track)
-    await session.commit()
-    await session.refresh(track)
+    await link_artists(session, track)
     return track
 
 async def list_tracks(session: AsyncSession, user_id: int) -> list[Track]:
@@ -76,6 +82,7 @@ async def delete_track(session: AsyncSession, track_id: int, user_id: int) -> bo
     if track is None:
         return False
     await session.execute(delete(CollectionTrack).where(CollectionTrack.track_id == track_id))
+    await session.execute(delete(TrackArtist).where(TrackArtist.track_id == track_id))
     await session.execute(delete(Favorite).where(Favorite.track_id == track_id))
     await session.execute(delete(Track).where(Track.id == track_id))
     await session.commit()
@@ -129,13 +136,6 @@ async def add_to_collection(session: AsyncSession, col: Collection, track: Track
         session.add(CollectionTrack(collection_id=col.id, track_id=track.id, position=(last.scalar() or 0) + 1))
         await session.commit()
 
-    if col.kind == "album" and col.artist_id is None and track.performer:
-        await session.refresh(col)
-        if col.artist_id is None:
-            artist = await get_or_create_artist(session, col.user_id, track.performer)
-            col.artist_id = artist.id
-            await session.commit()
-
 async def remove_from_collection(session: AsyncSession, col_id: int, track_id: int, user_id: int) -> None:
     if await get_collection(session, col_id, user_id) is None:
         return
@@ -159,23 +159,40 @@ async def delete_collection(session: AsyncSession, col_id: int, user_id: int) ->
     await session.execute(delete(Collection).where(Collection.id == col_id))
     await session.commit()
 
-# Аджасмент про исполнителей
+# Исполнители (всё автоматически)
 
-async def _find_artist(session: AsyncSession, user_id: int, name: str) -> Artist | None:
-    result = await session.execute(select(Artist).where(Artist.user_id == user_id))
-    key = name.strip().casefold()
-    return next((a for a in result.scalars().all() if a.name.casefold() == key), None)
+def split_artists(performer: str | None, title: str) -> list[str]:
+    parts = _SPLIT_RE.split(performer or "")
+    for feat in _TITLE_FEAT_RE.findall(title):
+        parts += _SPLIT_RE.split(feat)
 
-async def get_or_create_artist(session: AsyncSession, user_id: int, name: str) -> Artist:
-    name = name.strip()[:64]
+    names: dict[str, str] = {}
+    for part in parts:
+        name = part.strip(" ()[]")[:64].strip()
+        if name:
+            names.setdefault(name.casefold(), name)
+    return list(names.values())
+
+async def link_artists(session: AsyncSession, track: Track) -> None:
     async with _artist_lock:
-        artist = await _find_artist(session, user_id, name)
-        if artist is None:
-            artist = Artist(user_id=user_id, name=name)
-            session.add(artist)
-            await session.commit()
-            await session.refresh(artist)
-        return artist
+        result = await session.execute(select(Artist).where(Artist.user_id == track.user_id))
+        known = {a.name.casefold(): a for a in result.scalars().all()}
+        for name in split_artists(track.performer, track.title):
+            artist = known.get(name.casefold())
+            if artist is None:
+                artist = Artist(user_id=track.user_id, name=name)
+                session.add(artist)
+                await session.flush()  # чтобы появился id
+            if await session.get(TrackArtist, (track.id, artist.id)) is None:
+                session.add(TrackArtist(track_id=track.id, artist_id=artist.id))
+        await session.commit()
+
+async def sync_artists(session: AsyncSession) -> None:
+    await session.execute(delete(TrackArtist))
+    await session.commit()
+    result = await session.execute(select(Track).order_by(Track.id))
+    for track in result.scalars().all():
+        await link_artists(session, track)
 
 async def get_artist(session: AsyncSession, artist_id: int, user_id: int) -> Artist | None:
     result = await session.execute(
@@ -185,73 +202,51 @@ async def get_artist(session: AsyncSession, artist_id: int, user_id: int) -> Art
 
 async def list_artists(session: AsyncSession, user_id: int) -> list[tuple[Artist, int]]:
     result = await session.execute(
-        select(Artist, func.count(Collection.id))
-        .join(Collection, Collection.artist_id == Artist.id)
+        select(Artist, func.count(TrackArtist.track_id))
+        .join(TrackArtist, TrackArtist.artist_id == Artist.id)  # без треков = не показываем
         .where(Artist.user_id == user_id)
         .group_by(Artist.id)
-        .order_by(Artist.name)
     )
-    return [(a, n) for a, n in result.all()]
-
-async def artist_albums(session: AsyncSession, artist_id: int) -> list[Collection]:
-    result = await session.execute(
-        select(Collection).where(Collection.artist_id == artist_id).order_by(Collection.id)
-    )
-    return list(result.scalars().all())
+    return sorted(((a, n) for a, n in result.all()), key=lambda row: row[0].name.casefold())
 
 async def artist_tracks(session: AsyncSession, artist_id: int) -> list[Track]:
     result = await session.execute(
         select(Track)
-        .join(CollectionTrack, CollectionTrack.track_id == Track.id)
-        .join(Collection, Collection.id == CollectionTrack.collection_id)
-        .where(Collection.artist_id == artist_id)
-        .order_by(Collection.id, CollectionTrack.position, Track.id)
+        .join(TrackArtist, TrackArtist.track_id == Track.id)
+        .where(TrackArtist.artist_id == artist_id)
+        .order_by(Track.id)
     )
-    seen, tracks = set(), []
-    for t in result.scalars().all():  # трек может лежать в двух альбомах одного исполнителя - берём один раз
-        if t.id not in seen:
-            seen.add(t.id)
-            tracks.append(t)
-    return tracks
+    return list(result.scalars().all())
 
-async def set_album_artist(session: AsyncSession, col_id: int, user_id: int, name: str) -> None:
-    col = await get_collection(session, col_id, user_id)
-    if col is None or col.kind != "album":
-        return
-    name = name.strip()
-    if name in ("", "-"):
-        col.artist_id = None
-    else:
-        col.artist_id = (await get_or_create_artist(session, user_id, name)).id
-    await session.commit()
-
-async def rename_artist(session: AsyncSession, artist_id: int, user_id: int, new_name: str) -> Artist | None:
-    artist = await get_artist(session, artist_id, user_id)
-    if artist is None:
-        return None
-    new_name = new_name.strip()[:64]
-    if not new_name:
-        return artist
-    other = await _find_artist(session, user_id, new_name)
-    if other is not None and other.id != artist.id:
-        await session.execute(
-            update(Collection).where(Collection.artist_id == artist.id).values(artist_id=other.id)
-        )
-        await session.execute(delete(Artist).where(Artist.id == artist.id))
-        await session.commit()
-        return other
-    artist.name = new_name
-    await session.commit()
-    return artist
-
-async def delete_artist(session: AsyncSession, artist_id: int, user_id: int) -> None:
-    if await get_artist(session, artist_id, user_id) is None:
-        return
-    await session.execute(
-        update(Collection).where(Collection.artist_id == artist_id).values(artist_id=None)
+async def artist_albums(session: AsyncSession, artist_id: int) -> list[Collection]:
+    result = await session.execute(
+        select(Collection)
+        .join(CollectionTrack, CollectionTrack.collection_id == Collection.id)
+        .join(TrackArtist, TrackArtist.track_id == CollectionTrack.track_id)
+        .where(TrackArtist.artist_id == artist_id, Collection.kind == "album")
+        .distinct()
+        .order_by(Collection.id)
     )
-    await session.execute(delete(Artist).where(Artist.id == artist_id))
-    await session.commit()
+    return list(result.scalars().all())
+
+async def collection_artists(session: AsyncSession, col_id: int) -> list[Artist]:
+    result = await session.execute(
+        select(Artist)
+        .join(TrackArtist, TrackArtist.artist_id == Artist.id)
+        .join(CollectionTrack, CollectionTrack.track_id == TrackArtist.track_id)
+        .where(CollectionTrack.collection_id == col_id)
+        .order_by(CollectionTrack.position)
+    )
+    return list(dict.fromkeys(result.scalars().all()))  # без повторов, порядок как в альбоме
+
+async def track_artists(session: AsyncSession, track_id: int) -> list[Artist]:
+    result = await session.execute(
+        select(Artist)
+        .join(TrackArtist, TrackArtist.artist_id == Artist.id)
+        .where(TrackArtist.track_id == track_id)
+        .order_by(Artist.id)
+    )
+    return list(result.scalars().all())
 
 # НЕДОПИЛКИ
 

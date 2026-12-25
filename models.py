@@ -31,8 +31,7 @@ class Track(Base):
     added_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
-
-# новая сущность для исполнителей
+# исполнители создаются автоматически из тегов треков
 class Artist(Base):
     __tablename__ = "artists"
 
@@ -40,6 +39,14 @@ class Artist(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), index=True)
     name: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+# связь "исполнитель участвует в треке" (у трека их может быть несколько)
+class TrackArtist(Base):
+    __tablename__ = "track_artists"
+
+    track_id: Mapped[int] = mapped_column(Integer, ForeignKey("tracks.id"), primary_key=True)
+    artist_id: Mapped[int] = mapped_column(Integer, ForeignKey("artists.id"), primary_key=True, index=True)
 
 
 # альбом или плейлист (одна таблица, различаются полем kind)
@@ -50,8 +57,6 @@ class Collection(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), index=True)
     kind: Mapped[str] = mapped_column(String(16))   # "album" | "playlist"
     name: Mapped[str] = mapped_column(String(64))
-    # ИЗМЕНЕНО: вместо текстового поля artist - ссылка на исполнителя (None = не задан; только для альбомов)
-    artist_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("artists.id"), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 

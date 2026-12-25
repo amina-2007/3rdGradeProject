@@ -15,7 +15,6 @@ from aiogram.exceptions import TelegramBadRequest
 
 from config import token
 from database import SessionLocal, init_db
-import models
 import repository as repo
 
 bot = Bot(token)
@@ -59,6 +58,10 @@ def b(text: str, data: str) -> InlineKeyboardButton:
 def kb(*rows) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[list(r) for r in rows])
 
+def artist_rows(artists) -> list:
+    buttons = [b(f"🎤 {a.name}"[:40], f"ar:{a.id}") for a in artists[:20]]  # чтобы клавиатура не разрослась
+    return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+
 async def render(target, text: str, markup=None):
     if isinstance(target, CallbackQuery):
         if target.message is None or not isinstance(target.message, Message):
@@ -94,7 +97,7 @@ async def show_menu(target):
     await render(target, "Пришли аудиофайл, и я его сохраню.\nИли выбери раздел библиотеки:", kb(
         [b("🎵 Все треки", "page:0:0")],
         [b("💿 Альбомы", "kinds:album"), b("📋 Плейлисты", "kinds:playlist")],
-        [b("🎤 Исполнители", "artists")]
+        [b("🎤 Исполнители", "artists:0")]
     ))
 
 async def show_kinds(target, kind: str):
@@ -111,44 +114,62 @@ async def show_collection(target, col_id: int):
     async with SessionLocal() as session:
         col = await repo.get_collection(session, col_id, uid)
         count = await repo.collection_size(session, col_id) if col else 0
-        artist = await repo.get_artist(session, col.artist_id, uid) if col and col.artist_id else None
+        artists = await repo.collection_artists(session, col_id) if col and col.kind == "album" else []
     if not col:
         return await show_menu(target)
     icon = "💿" if col.kind == "album" else "📋"
     text = f"{icon} {col.name}\n"
     if col.kind == "album":
-        text += f"Исполнитель: {artist.name if artist else '—'}\n"
+        names = ", ".join(a.name for a in artists[:20]) or "—"
+        if len(artists) > 20:
+            names += f" и ещё {len(artists) - 20}"
+        text += f"Исполнители: {names}\n"
     text += f"Треков: {count}"
-    edit_row = [b("✏ Название", f"edit:name:{col_id}")]
-    if col.kind == "album":
-        edit_row.append(b("✏ Исполнитель", f"edit:artist:{col_id}"))
     rows = [
         [b("▶ Отправить", f"send:{col_id}"), b("🔀 Перемешать", f"shuf:{col_id}")],
         [b("➕ Добавить треки", f"add:{col_id}"), b("🎵 Треки", f"page:{col_id}:0")],
-        edit_row,
+        [b("✏ Название", f"edit:{col_id}")],
+        *artist_rows(artists),
+        [b("❌ Удалить", f"delc:{col_id}"), b("⬅ Назад", f"kinds:{col.kind}")],
     ]
-    if artist:
-        rows.append([b(f"🎤 {artist.name}"[:40], f"ar:{artist.id}")])
-    rows.append([b("❌ Удалить", f"delc:{col_id}"), b("⬅ Назад", f"kinds:{col.kind}")])
     await render(target, text, kb(*rows))
+
+async def load_tracks(session, col_id: int, uid: int):
+    if col_id == 0:
+        return await repo.list_tracks(session, uid)
+    if col_id > 0:
+        col = await repo.get_collection(session, col_id, uid)
+        return await repo.collection_tracks(session, col_id) if col else []
+    artist = await repo.get_artist(session, -col_id, uid)
+    return await repo.artist_tracks(session, artist.id) if artist else []
 
 async def show_tracks(target, col_id: int, page: int = 0):
     uid = target.from_user.id
+    albums = []
     async with SessionLocal() as session:
         if col_id == 0:
-            tracks = await repo.list_tracks(session, uid)
             title, back = "🎵 Все треки", "menu"
-        else:
+        elif col_id > 0:
             col = await repo.get_collection(session, col_id, uid)
             if not col:
                 return await show_menu(target)
-            tracks = await repo.collection_tracks(session, col_id)
             title, back = col.name, f"col:{col_id}"
+        else:
+            artist = await repo.get_artist(session, -col_id, uid)
+            if not artist:
+                return await show_artists(target)
+            albums = await repo.artist_albums(session, artist.id)
+            title, back = f"🎤 {artist.name}", "artists:0"
+        tracks = await load_tracks(session, col_id, uid)
 
-    pages = max(1, -(-len(tracks) // PAGE_SIZE))  # округление вверх
+    if col_id < 0:
+        title += f"\nТреков: {len(tracks)}\nАльбомов: {len(albums)}"
+
+    pages = max(1, -(-len(tracks) // PAGE_SIZE))
     page = min(max(page, 0), pages - 1)
-    rows = [[b(track_label(t), f"trk:{t.id}:{col_id}")]
-            for t in tracks[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
+    rows = [[b(f"💿 {a.name}"[:40], f"col:{a.id}")] for a in albums] if page == 0 else []
+    rows += [[b(track_label(t), f"trk:{t.id}:{col_id}")]
+             for t in tracks[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
 
     nav = []
     if page > 0:
@@ -157,14 +178,15 @@ async def show_tracks(target, col_id: int, page: int = 0):
     if page < pages - 1:
         nav.append(b("▶", f"page:{col_id}:{page + 1}"))
     rows.append(nav)
-    if col_id == 0:
-        rows.append([b("▶ Отправить все", "send:0"), b("🔀 Перемешать", "shuf:0")])
+    if col_id <= 0:
+        rows.append([b("▶ Отправить все", f"send:{col_id}"), b("🔀 Перемешать", f"shuf:{col_id}")])
     rows.append([b("⬅ Назад", back)])
     await render(target, title if tracks else f"{title}\n\nПока пусто.", kb(*rows))
 
 async def show_track(target, track_id: int, col_id: int):
     async with SessionLocal() as session:
         t = await repo.get_track(session, track_id, target.from_user.id)
+        artists = await repo.track_artists(session, track_id) if t else []
     if not t:
         return await show_tracks(target, col_id)
     rows = [[b("▶ Получить", f"get:{track_id}")]]
@@ -174,35 +196,32 @@ async def show_track(target, track_id: int, col_id: int):
                      b("🗑 Удалить текст", f"lyd:{track_id}:{col_id}")])
     else:
         rows.append([b("📝 Добавить текст", f"lye:{track_id}:{col_id}")])
-    if col_id:
+    rows += artist_rows(artists)
+    if col_id > 0:
         rows.append([b("➖ Убрать из коллекции", f"rm:{track_id}:{col_id}")])
     rows.append([b("🗑 Удалить из библиотеки", f"delt:{track_id}:{col_id}")])
     rows.append([b("⬅ Назад", f"page:{col_id}:0")])
     await render(target, track_label(t) + ("\n📝 Есть текст" if t.lyrics else ""), kb(*rows))
 
-async def show_artists(target):
+async def show_artists(target, page: int = 0):
     async with SessionLocal() as session:
-        artists = await repo.list_artists(session, target.from_user.id)  # [(исполнитель, число альбомов)]
-    rows = [[b(f"{a.name} ({n})", f"ar:{a.id}")] for a, n in artists]
+        artists = await repo.list_artists(session, target.from_user.id)  # [(исполнитель, число треков)]
+    pages = max(1, -(-len(artists) // PAGE_SIZE))
+    page = min(max(page, 0), pages - 1)
+    rows = [[b(f"{a.name[:40]} ({n})", f"ar:{a.id}")]
+            for a, n in artists[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
+    nav = []
+    if page > 0:
+        nav.append(b("◀", f"artists:{page - 1}"))
+    nav.append(b(f"{page + 1}/{pages}", "noop"))
+    if page < pages - 1:
+        nav.append(b("▶", f"artists:{page + 1}"))
+    rows.append(nav)
     rows.append([b("⬅ Назад", "menu")])
     text = "🎤 Исполнители"
     if not artists:
-        text += "\n\nПока пусто. Исполнитель появляется, когда он указан у альбома."
+        text += "\n\nПока пусто. Пришли трек, у которого указан исполнитель."
     await render(target, text, kb(*rows))
-
-async def show_artist(target, artist_id: int):
-    uid = target.from_user.id
-    async with SessionLocal() as session:
-        artist = await repo.get_artist(session, artist_id, uid)
-        albums = await repo.artist_albums(session, artist_id) if artist else []
-        tracks = await repo.artist_tracks(session, artist_id) if artist else []
-    if not artist:
-        return await show_menu(target)
-    rows = [[b(f"💿 {a.name}"[:40], f"col:{a.id}")] for a in albums]
-    rows.append([b("▶ Отправить всё", f"ars:{artist_id}"), b("🔀 Перемешать", f"arh:{artist_id}")])
-    rows.append([b("✏ Имя", f"are:{artist_id}")])
-    rows.append([b("❌ Удалить", f"ard:{artist_id}"), b("⬅ Назад", "artists")])
-    await render(target, f"🎤 {artist.name}\nАльбомов: {len(albums)}\nТреков: {len(tracks)}", kb(*rows))
 
 def upload_text(name: str, count: int) -> str:
     return (f"Присылай треки в «{name}».\n"
@@ -288,23 +307,15 @@ async def edit_value(message: Message, state: FSMContext):
     st = await state.get_data()
     await state.clear()
     raw = message.text.strip()
-    uid, text, field = message.from_user.id, raw[:64], st["field"]
+    uid = message.from_user.id
 
-    if field == "lyrics":
+    if st["field"] == "lyrics":
         async with SessionLocal() as session:
             await repo.set_lyrics(session, st["track_id"], uid, raw)
         return await show_track(message, st["track_id"], st["col_id"])
 
-    if field == "aname":
-        async with SessionLocal() as session:
-            artist = await repo.rename_artist(session, st["artist_id"], uid, text)
-        return await (show_artist(message, artist.id) if artist else show_artists(message))
-
     async with SessionLocal() as session:
-        if field == "artist":
-            await repo.set_album_artist(session, st["col_id"], uid, text)
-        else:
-            await repo.update_collection(session, st["col_id"], uid, text)
+        await repo.update_collection(session, st["col_id"], uid, raw[:64])
     await show_collection(message, st["col_id"])
 
 @dp.message()
@@ -394,13 +405,8 @@ async def cb_lyrics_del(call: CallbackQuery):
 async def cb_send(call: CallbackQuery):
     assert call.data is not None
     action, col_id = call.data.split(":")
-    col_id = int(col_id)
     async with SessionLocal() as session:
-        if col_id == 0:
-            tracks = await repo.list_tracks(session, call.from_user.id)
-        else:
-            col = await repo.get_collection(session, col_id, call.from_user.id)
-            tracks = await repo.collection_tracks(session, col_id) if col else []
+        tracks = await load_tracks(session, int(col_id), call.from_user.id)
     await send_tracks(call, tracks, action == "shuf")
 
 @dp.callback_query(F.data.startswith("add:"))
@@ -428,14 +434,10 @@ async def cb_done(call: CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data.startswith("edit:"))
 async def cb_edit(call: CallbackQuery, state: FSMContext):
     assert call.data is not None
-    _, field, col_id = call.data.split(":")
+    col_id = int(call.data.split(":")[1])
     await state.set_state(EditCol.value)
-    await state.update_data(col_id=int(col_id), field=field)
-    if field == "name":
-        prompt = "Напиши новое название (или /cancel для отмены):"
-    else:
-        prompt = "Напиши исполнителя (или «-», чтобы убрать; /cancel для отмены):"
-    await render(call, prompt)
+    await state.update_data(col_id=col_id, field="name")
+    await render(call, "Напиши новое название (или /cancel для отмены):")
 
 @dp.callback_query(F.data.startswith("rm:"))
 async def cb_rm(call: CallbackQuery):
@@ -481,47 +483,15 @@ async def cb_delc_ok(call: CallbackQuery):
         await repo.delete_collection(session, col_id, call.from_user.id)
     await show_kinds(call, kind)
 
-@dp.callback_query(F.data == "artists")
+@dp.callback_query(F.data.startswith("artists:"))
 async def cb_artists(call: CallbackQuery):
-    await show_artists(call)
+    assert call.data is not None
+    await show_artists(call, int(call.data.split(":")[1]))
 
 @dp.callback_query(F.data.startswith("ar:"))
 async def cb_artist(call: CallbackQuery):
     assert call.data is not None
-    await show_artist(call, int(call.data.split(":")[1]))
-
-@dp.callback_query(F.data.startswith(("ars:", "arh:")))
-async def cb_artist_send(call: CallbackQuery):
-    assert call.data is not None
-    action, artist_id = call.data.split(":")
-    async with SessionLocal() as session:
-        artist = await repo.get_artist(session, int(artist_id), call.from_user.id)
-        tracks = await repo.artist_tracks(session, artist.id) if artist else []
-    await send_tracks(call, tracks, action == "arh")
-
-@dp.callback_query(F.data.startswith("are:"))
-async def cb_artist_rename(call: CallbackQuery, state: FSMContext):
-    assert call.data is not None
-    await state.set_state(EditCol.value)
-    await state.update_data(artist_id=int(call.data.split(":")[1]), field="aname")
-    await render(call, "Напиши новое имя исполнителя (или /cancel для отмены).\n"
-                       "Если такой исполнитель уже есть, их альбомы объединятся:")
-
-@dp.callback_query(F.data.startswith("ard:"))
-async def cb_artist_del(call: CallbackQuery):
-    assert call.data is not None
-    artist_id = call.data.split(":")[1]
-    await render(call, "Удалить исполнителя? Альбомы и треки останутся, просто без исполнителя.", kb(
-        [b("❌ Да, удалить", f"ard_ok:{artist_id}")],
-        [b("⬅ Отмена", f"ar:{artist_id}")],
-    ))
-
-@dp.callback_query(F.data.startswith("ard_ok:"))
-async def cb_artist_del_ok(call: CallbackQuery):
-    assert call.data is not None
-    async with SessionLocal() as session:
-        await repo.delete_artist(session, int(call.data.split(":")[1]), call.from_user.id)
-    await show_artists(call)
+    await show_tracks(call, -int(call.data.split(":")[1]))
 
 async def set_commands():
     await bot.set_my_commands([
@@ -533,6 +503,8 @@ async def set_commands():
 
 async def main():
     await init_db()
+    async with SessionLocal() as session:
+        await repo.sync_artists(session)
     await set_commands()
     await dp.start_polling(bot)
 
