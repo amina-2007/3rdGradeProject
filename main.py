@@ -58,8 +58,19 @@ def b(text: str, data: str) -> InlineKeyboardButton:
 def kb(*rows) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[list(r) for r in rows])
 
-def artist_rows(artists) -> list:
-    buttons = [b(f"🎤 {a.name}"[:40], f"ar:{a.id}") for a in artists[:20]]  # чтобы клавиатура не разрослась
+# куда ведёт "Назад" со страницы исполнителя: {user_id: {artist_id: callback_data}}
+artist_back: dict[int, dict[int, str]] = {}
+
+def remember_back(user_id: int, artist_id: int, origin: str):
+    chain = artist_back.setdefault(user_id, {})
+    if not (origin.startswith("trk:") and origin.split(":")[-1].startswith("-")):
+        chain.clear()  # пришли не из вкладки исполнителя - начинаем путь заново
+    chain.setdefault(artist_id, origin)  # не перезаписываем, иначе "Назад" может зациклиться
+
+def artist_rows(artists, origin: str, col_id: int = 0) -> list:
+    # если это карточка трека внутри вкладки этого же исполнителя, просто возвращаемся в неё
+    buttons = [b(f"🎤 {a.name}"[:40], f"page:{col_id}:0" if col_id == -a.id else f"ar:{a.id}:{origin}")
+               for a in artists[:20]]  # чтобы клавиатура не разрослась
     return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
 
 async def render(target, text: str, markup=None):
@@ -129,11 +140,12 @@ async def show_collection(target, col_id: int):
         [b("▶ Отправить", f"send:{col_id}"), b("🔀 Перемешать", f"shuf:{col_id}")],
         [b("➕ Добавить треки", f"add:{col_id}"), b("🎵 Треки", f"page:{col_id}:0")],
         [b("✏ Название", f"edit:{col_id}")],
-        *artist_rows(artists),
+        *artist_rows(artists, f"col:{col_id}"),
         [b("❌ Удалить", f"delc:{col_id}"), b("⬅ Назад", f"kinds:{col.kind}")],
     ]
     await render(target, text, kb(*rows))
 
+# col_id: 0 = все треки, >0 = коллекция, <0 = исполнитель (минус его id)
 async def load_tracks(session, col_id: int, uid: int):
     if col_id == 0:
         return await repo.list_tracks(session, uid)
@@ -159,13 +171,14 @@ async def show_tracks(target, col_id: int, page: int = 0):
             if not artist:
                 return await show_artists(target)
             albums = await repo.artist_albums(session, artist.id)
-            title, back = f"🎤 {artist.name}", "artists:0"
+            title = f"🎤 {artist.name}"
+            back = artist_back.get(uid, {}).get(artist.id, "artists:0")
         tracks = await load_tracks(session, col_id, uid)
 
     if col_id < 0:
         title += f"\nТреков: {len(tracks)}\nАльбомов: {len(albums)}"
 
-    pages = max(1, -(-len(tracks) // PAGE_SIZE))
+    pages = max(1, -(-len(tracks) // PAGE_SIZE))  # округление вверх
     page = min(max(page, 0), pages - 1)
     rows = [[b(f"💿 {a.name}"[:40], f"col:{a.id}")] for a in albums] if page == 0 else []
     rows += [[b(track_label(t), f"trk:{t.id}:{col_id}")]
@@ -196,7 +209,7 @@ async def show_track(target, track_id: int, col_id: int):
                      b("🗑 Удалить текст", f"lyd:{track_id}:{col_id}")])
     else:
         rows.append([b("📝 Добавить текст", f"lye:{track_id}:{col_id}")])
-    rows += artist_rows(artists)
+    rows += artist_rows(artists, f"trk:{track_id}:{col_id}", col_id)
     if col_id > 0:
         rows.append([b("➖ Убрать из коллекции", f"rm:{track_id}:{col_id}")])
     rows.append([b("🗑 Удалить из библиотеки", f"delt:{track_id}:{col_id}")])
@@ -208,7 +221,7 @@ async def show_artists(target, page: int = 0):
         artists = await repo.list_artists(session, target.from_user.id)  # [(исполнитель, число треков)]
     pages = max(1, -(-len(artists) // PAGE_SIZE))
     page = min(max(page, 0), pages - 1)
-    rows = [[b(f"{a.name[:40]} ({n})", f"ar:{a.id}")]
+    rows = [[b(f"{a.name[:40]} ({n})", f"ar:{a.id}:artists:{page}")]
             for a, n in artists[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
     nav = []
     if page > 0:
@@ -491,7 +504,9 @@ async def cb_artists(call: CallbackQuery):
 @dp.callback_query(F.data.startswith("ar:"))
 async def cb_artist(call: CallbackQuery):
     assert call.data is not None
-    await show_tracks(call, -int(call.data.split(":")[1]))
+    _, artist_id, origin = call.data.split(":", 2)
+    remember_back(call.from_user.id, int(artist_id), origin)
+    await show_tracks(call, -int(artist_id))
 
 async def set_commands():
     await bot.set_my_commands([
