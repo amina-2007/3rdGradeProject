@@ -10,6 +10,7 @@ from aiogram.types import (
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext  # однажды пойму кто такой этот ваш фсм
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.exceptions import TelegramBadRequest
 
 
@@ -18,7 +19,8 @@ from database import SessionLocal, init_db
 import repository as repo
 
 bot = Bot(token)
-dp = Dispatcher()
+# вот это оч важная штука, без которой сбивается порядок треков
+dp = Dispatcher(events_isolation=SimpleEventIsolation())
 
 PAGE_SIZE = 10  # число треков на странице списка (оставлю 10 тк ну паки тг)
 
