@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, func
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from database import Base
@@ -25,13 +25,14 @@ class Track(Base):
     duration: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     file_id: Mapped[str] = mapped_column(String(256))
+    lyrics: Mapped[str | None] = mapped_column(Text, nullable=True)
     file_unique_id: Mapped[str] = mapped_column(String(128), index=True)
 
     added_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
-# НОВОЕ: исполнитель - отдельная сущность. Он "коллекция альбомов":
-# альбомы ссылаются на него через Collection.artist_id, а его треки - это треки всех его альбомов.
+
+# новая сущность для исполнителей
 class Artist(Base):
     __tablename__ = "artists"
 
@@ -55,7 +56,6 @@ class Collection(Base):
 
 
 # связь "трек лежит в коллекции". Трек хранится один раз, а здесь только ссылки.
-# position задаёт порядок треков внутри коллекции.
 class CollectionTrack(Base):
     __tablename__ = "collection_tracks"
 

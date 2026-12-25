@@ -1,34 +1,33 @@
 import asyncio
-import random  # для перемешивания треков
+import random
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, InputMediaAudio,
     ReactionTypeEmoji,
-    BotCommand,  # для меню команд
+    BotCommand
 )
 from aiogram.filters import Command
-from aiogram.fsm.context import FSMContext  # FSM нужен для "режимов" (ждём название, принимаем треки)
+from aiogram.fsm.context import FSMContext  # однажды пойму кто такой этот ваш фсм
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.exceptions import TelegramBadRequest
 
 
 from config import token
 from database import SessionLocal, init_db
-import models  # noqa: F401  (нужно, чтобы init_db увидел таблицы)
+import models
 import repository as repo
 
 bot = Bot(token)
-dp = Dispatcher()  # по умолчанию хранилище состояний MemoryStorage (сбрасывается при перезапуске бота)
+dp = Dispatcher()
 
-PAGE_SIZE = 8  # сколько треков на одной странице списка
+PAGE_SIZE = 10  # число треков на странице списка (оставлю 10 тк ну паки тг)
 
 def track_label(t) -> str:
     text = f"{t.performer} — {t.title}" if t.performer else t.title
     return text[:45]
 
 async def save_audio(session, message: Message):
-    """Общая часть для обоих хендлеров аудио - пользователь + трек в библиотеку (без дублей)."""
     assert message.from_user is not None
     assert message.audio is not None
     a = message.audio
@@ -43,9 +42,7 @@ async def save_audio(session, message: Message):
         file_unique_id=a.file_unique_id,
     )
 
-# ---------------------------------------------------------------------------
-# состояния (FSM) и мелкие помощники для интерфейса
-# ---------------------------------------------------------------------------
+# ФСМ жуть
 
 class CreateFlow(StatesGroup):
     name = State()      # ждём название новой коллекции
@@ -75,8 +72,6 @@ async def render(target, text: str, markup=None):
     else:
         await target.answer(text, reply_markup=markup)
 
-# НОВОЕ: общая отправка списка треков (раньше этот код был внутри cb_send).
-# Используется для коллекций, библиотеки и исполнителей.
 async def send_tracks(call: CallbackQuery, tracks: list, shuffle: bool):
     file_ids = [t.file_id for t in tracks]
     if not file_ids:
@@ -87,22 +82,19 @@ async def send_tracks(call: CallbackQuery, tracks: list, shuffle: bool):
     if shuffle:
         random.shuffle(file_ids)
     await call.answer()
-    for i in range(0, len(file_ids), 10):  # send_media_group принимает 2-10 аудио за раз
+    for i in range(0, len(file_ids), 10):
         chunk = file_ids[i:i + 10]
         if len(chunk) == 1:
             await msg.answer_audio(chunk[0])
         else:
             await msg.answer_media_group([InputMediaAudio(media=f) for f in chunk])
 
-# ---------------------------------------------------------------------------
-# экраны (каждый принимает Message или CallbackQuery)
-# ---------------------------------------------------------------------------
 
 async def show_menu(target):
-    await render(target, "Твоя библиотека:", kb(
+    await render(target, "Пришли аудиофайл, и я его сохраню.\nИли выбери раздел библиотеки:", kb(
         [b("🎵 Все треки", "page:0:0")],
         [b("💿 Альбомы", "kinds:album"), b("📋 Плейлисты", "kinds:playlist")],
-        [b("🎤 Исполнители", "artists")],  # НОВОЕ
+        [b("🎤 Исполнители", "artists")]
     ))
 
 async def show_kinds(target, kind: str):
@@ -119,7 +111,6 @@ async def show_collection(target, col_id: int):
     async with SessionLocal() as session:
         col = await repo.get_collection(session, col_id, uid)
         count = await repo.collection_size(session, col_id) if col else 0
-        # ИЗМЕНЕНО: исполнитель теперь отдельный объект, достаём его по artist_id
         artist = await repo.get_artist(session, col.artist_id, uid) if col and col.artist_id else None
     if not col:
         return await show_menu(target)
@@ -136,13 +127,12 @@ async def show_collection(target, col_id: int):
         [b("➕ Добавить треки", f"add:{col_id}"), b("🎵 Треки", f"page:{col_id}:0")],
         edit_row,
     ]
-    if artist:  # НОВОЕ: быстрый переход на экран исполнителя
+    if artist:
         rows.append([b(f"🎤 {artist.name}"[:40], f"ar:{artist.id}")])
     rows.append([b("❌ Удалить", f"delc:{col_id}"), b("⬅ Назад", f"kinds:{col.kind}")])
     await render(target, text, kb(*rows))
 
 async def show_tracks(target, col_id: int, page: int = 0):
-    """Список треков с пагинацией. col_id == 0 - вся библиотека ("Все треки")."""
     uid = target.from_user.id
     async with SessionLocal() as session:
         if col_id == 0:
@@ -167,7 +157,7 @@ async def show_tracks(target, col_id: int, page: int = 0):
     if page < pages - 1:
         nav.append(b("▶", f"page:{col_id}:{page + 1}"))
     rows.append(nav)
-    if col_id == 0:  # у коллекций эти кнопки есть на её собственном экране
+    if col_id == 0:
         rows.append([b("▶ Отправить все", "send:0"), b("🔀 Перемешать", "shuf:0")])
     rows.append([b("⬅ Назад", back)])
     await render(target, title if tracks else f"{title}\n\nПока пусто.", kb(*rows))
@@ -178,13 +168,18 @@ async def show_track(target, track_id: int, col_id: int):
     if not t:
         return await show_tracks(target, col_id)
     rows = [[b("▶ Получить", f"get:{track_id}")]]
+    if t.lyrics:
+        rows.append([b("📄 Показать текст", f"ly:{track_id}:{col_id}")])
+        rows.append([b("✏ Изменить текст", f"lye:{track_id}:{col_id}"),
+                     b("🗑 Удалить текст", f"lyd:{track_id}:{col_id}")])
+    else:
+        rows.append([b("📝 Добавить текст", f"lye:{track_id}:{col_id}")])
     if col_id:
         rows.append([b("➖ Убрать из коллекции", f"rm:{track_id}:{col_id}")])
     rows.append([b("🗑 Удалить из библиотеки", f"delt:{track_id}:{col_id}")])
     rows.append([b("⬅ Назад", f"page:{col_id}:0")])
-    await render(target, track_label(t), kb(*rows))
+    await render(target, track_label(t) + ("\n📝 Есть текст" if t.lyrics else ""), kb(*rows))
 
-# НОВОЕ: экраны исполнителей
 async def show_artists(target):
     async with SessionLocal() as session:
         artists = await repo.list_artists(session, target.from_user.id)  # [(исполнитель, число альбомов)]
@@ -215,32 +210,19 @@ def upload_text(name: str, count: int) -> str:
             f"Когда закончишь, нажми «Готово».")
 
 async def start_create(target, state: FSMContext, kind: str):
-    """Общий старт создания (используется и командой, и кнопкой)."""
     await state.clear()
     await state.set_state(CreateFlow.name)
     await state.update_data(kind=kind)
     word = "альбома" if kind == "album" else "плейлиста"
     await render(target, f"Напиши название {word} (или /cancel для отмены):")
 
-# ---------------------------------------------------------------------------
-# КОМАНДЫ
-# ---------------------------------------------------------------------------
 
-@dp.message(Command("start"))
+@dp.message(Command("start", "menu", "list"))
 async def cmd_start(message: Message, state: FSMContext):
     assert message.from_user is not None
     await state.clear()
     async with SessionLocal() as session:
         await repo.upsert_user(session, message.from_user.id, message.from_user.username)
-    await message.answer(
-        "Привет! Пришли мне аудиофайл, и я его сохраню.\n"
-        "/library - твоя библиотека, альбомы, плейлисты и исполнители."
-    )
-
-# /list оставлен как псевдоним /library, можно убрать
-@dp.message(Command("library", "list"))
-async def cmd_library(message: Message, state: FSMContext):
-    await state.clear()  # заодно работает как "отмена" любого режима
     await show_menu(message)
 
 @dp.message(Command("new_album"))
@@ -251,33 +233,12 @@ async def cmd_new_album(message: Message, state: FSMContext):
 async def cmd_new_playlist(message: Message, state: FSMContext):
     await start_create(message, state, "playlist")
 
-# Правило: команды выше хендлеров состояний, fallback - последний среди @dp.message
 @dp.message(Command("cancel"))
 async def cmd_cancel(message: Message, state: FSMContext):
     await state.clear()
     await message.answer("Отменено.")
     await show_menu(message)
 
-@dp.message(Command("menu"))
-async def cmd_menu(message: Message, state: FSMContext):
-    await state.clear()
-    await show_menu(message)
-
-@dp.message(Command("help"))
-async def cmd_help(message: Message):
-    await message.answer(
-        "/library — библиотека\n"
-        "/new_album — создать альбом\n"
-        "/new_playlist — создать плейлист\n"
-        "/cancel — отменить действие"
-    )
-
-# ---------------------------------------------------------------------------
-# ПРИЁМ АУДИО
-# ---------------------------------------------------------------------------
-
-# Режим загрузки в коллекцию. ВАЖНО: должен стоять ВЫШЕ общего F.audio,
-# иначе общий хендлер перехватит сообщение первым.
 @dp.message(Uploading.tracks, F.audio)
 async def handle_audio_to_collection(message: Message, state: FSMContext):
     assert message.from_user is not None
@@ -285,13 +246,12 @@ async def handle_audio_to_collection(message: Message, state: FSMContext):
     st = await state.get_data()
     async with SessionLocal() as session:
         col = await repo.get_collection(session, st["col_id"], message.from_user.id)
-        if not col:  # коллекцию успели удалить
+        if not col:
             await state.clear()
             return await message.answer("Коллекция не найдена.")
         track = await save_audio(session, message)
-        await repo.add_to_collection(session, col, track)  # для альбома заодно подставит исполнителя
+        await repo.add_to_collection(session, col, track)
         count = await repo.collection_size(session, col.id)
-    # вместо "трек добавлен" на каждый файл просто обновляем счётчик в одном сообщении
     try:
         await bot.edit_message_text(
             upload_text(col.name, count), chat_id=message.chat.id, message_id=st["status_id"],
@@ -301,19 +261,13 @@ async def handle_audio_to_collection(message: Message, state: FSMContext):
         pass
 
 @dp.message(F.audio)
-async def handle_audio(message: Message):  # обычный режим: молча сохраняем в библиотеку
+async def handle_audio(message: Message):
     async with SessionLocal() as session:
         await save_audio(session, message)
-
-    # вместо "Трек сохранён!" на каждый файл - реакция 👍 (не спамит при пачке файлов)
     try:
         await message.react([ReactionTypeEmoji(emoji="👍")])
     except Exception:  # реакции недоступны - тогда обычный ответ
         await message.answer("Трек сохранён!")
-
-# ---------------------------------------------------------------------------
-# ТЕКСТОВЫЙ ВВОД В РЕЖИМАХ (регистрируются раньше fallback)
-# ---------------------------------------------------------------------------
 
 @dp.message(CreateFlow.name, F.text)
 async def create_name(message: Message, state: FSMContext):
@@ -323,27 +277,27 @@ async def create_name(message: Message, state: FSMContext):
     async with SessionLocal() as session:
         await repo.upsert_user(session, message.from_user.id, message.from_user.username)
         col = await repo.create_collection(session, message.from_user.id, kind, message.text.strip()[:64])
-    # сразу включаем режим загрузки: одно сообщение со счётчиком и кнопкой "Готово"
     status = await message.answer(upload_text(col.name, 0), reply_markup=kb([b("✅ Готово", f"done:{col.id}")]))
     await state.set_state(Uploading.tracks)
     await state.update_data(col_id=col.id, status_id=status.message_id)
 
-# ИЗМЕНЕНО: теперь три варианта поля field:
-#   "name"   - название коллекции
-#   "artist" - исполнитель альбома (по имени: найдём существующего или создадим; "-" убирает)
-#   "aname"  - НОВОЕ: переименование самого исполнителя (id лежит в artist_id)
 @dp.message(EditCol.value, F.text)
 async def edit_value(message: Message, state: FSMContext):
     assert message.from_user is not None
     assert message.text is not None
     st = await state.get_data()
     await state.clear()
-    uid, text, field = message.from_user.id, message.text.strip()[:64], st["field"]
+    raw = message.text.strip()
+    uid, text, field = message.from_user.id, raw[:64], st["field"]
+
+    if field == "lyrics":
+        async with SessionLocal() as session:
+            await repo.set_lyrics(session, st["track_id"], uid, raw)
+        return await show_track(message, st["track_id"], st["col_id"])
 
     if field == "aname":
         async with SessionLocal() as session:
             artist = await repo.rename_artist(session, st["artist_id"], uid, text)
-        # при слиянии с уже существующим исполнителем вернётся он, поэтому открываем его
         return await (show_artist(message, artist.id) if artist else show_artists(message))
 
     async with SessionLocal() as session:
@@ -355,13 +309,9 @@ async def edit_value(message: Message, state: FSMContext):
 
 @dp.message()
 async def fallback(message: Message):
-    await message.answer("Пришли аудиофайл или используй /library") # дескать вместо list будет library но мы пока не углуюились в бред дипсика. смотрим issue
+    await message.answer("Пришли аудиофайл или используй /start")
 
-# ---------------------------------------------------------------------------
-# ОБРАБОТЧИКИ КНОПОК
-# ---------------------------------------------------------------------------
-
-@dp.callback_query(F.data == "noop")  # кнопка-счётчик страниц
+@dp.callback_query(F.data == "noop")
 async def cb_noop(call: CallbackQuery):
     await call.answer()
 
@@ -407,7 +357,39 @@ async def cb_get(call: CallbackQuery):
         await msg.answer_audio(t.file_id)
     await call.answer()
 
-# --- отправка всей коллекции / библиотеки (send - по порядку, shuf - вперемешку)
+# тексты песен
+
+@dp.callback_query(F.data.startswith("ly:"))
+async def cb_lyrics_show(call: CallbackQuery):
+    assert call.data is not None
+    track_id = int(call.data.split(":")[1])
+    async with SessionLocal() as session:
+        t = await repo.get_track(session, track_id, call.from_user.id)
+    msg = call.message
+    if not t or not t.lyrics or not isinstance(msg, Message):
+        return await call.answer("Текста нет", show_alert=True)
+    await call.answer()
+    text = f"📝 {track_label(t)}\n\n{t.lyrics}"
+    for i in range(0, len(text), 4096):
+        await msg.answer(text[i:i + 4096])
+
+@dp.callback_query(F.data.startswith("lye:"))
+async def cb_lyrics_edit(call: CallbackQuery, state: FSMContext):
+    assert call.data is not None
+    _, track_id, col_id = call.data.split(":")
+    await state.set_state(EditCol.value)  # тот же режим ввода текста
+    await state.update_data(track_id=int(track_id), col_id=int(col_id), field="lyrics")
+    await render(call, "Пришли текст песни одним сообщением (или /cancel для отмены).\n"
+                       "Если текст уже был, он заменится:")
+
+@dp.callback_query(F.data.startswith("lyd:"))
+async def cb_lyrics_del(call: CallbackQuery):
+    assert call.data is not None
+    _, track_id, col_id = call.data.split(":")
+    async with SessionLocal() as session:
+        await repo.set_lyrics(session, int(track_id), call.from_user.id, None)
+    await show_track(call, int(track_id), int(col_id))
+
 @dp.callback_query(F.data.startswith(("send:", "shuf:")))
 async def cb_send(call: CallbackQuery):
     assert call.data is not None
@@ -419,10 +401,8 @@ async def cb_send(call: CallbackQuery):
         else:
             col = await repo.get_collection(session, col_id, call.from_user.id)
             tracks = await repo.collection_tracks(session, col_id) if col else []
-    await send_tracks(call, tracks, action == "shuf")  # ИЗМЕНЕНО: отправка вынесена в send_tracks
+    await send_tracks(call, tracks, action == "shuf")
 
-# --- добавление треков в существующую коллекцию.
-# Уже сохранённый трек можно просто прислать ещё раз: дубль не создастся, он только добавится в коллекцию.
 @dp.callback_query(F.data.startswith("add:"))
 async def cb_add(call: CallbackQuery, state: FSMContext):
     assert call.data is not None
@@ -445,7 +425,6 @@ async def cb_done(call: CallbackQuery, state: FSMContext):
     await state.clear()
     await show_collection(call, int(call.data.split(":")[1]))
 
-# --- переименование коллекции / смена исполнителя альбома
 @dp.callback_query(F.data.startswith("edit:"))
 async def cb_edit(call: CallbackQuery, state: FSMContext):
     assert call.data is not None
@@ -454,11 +433,10 @@ async def cb_edit(call: CallbackQuery, state: FSMContext):
     await state.update_data(col_id=int(col_id), field=field)
     if field == "name":
         prompt = "Напиши новое название (или /cancel для отмены):"
-    else:  # ИЗМЕНЕНО: подсказка про "-"
+    else:
         prompt = "Напиши исполнителя (или «-», чтобы убрать; /cancel для отмены):"
     await render(call, prompt)
 
-# --- убрать трек из коллекции (сам трек остаётся в библиотеке)
 @dp.callback_query(F.data.startswith("rm:"))
 async def cb_rm(call: CallbackQuery):
     assert call.data is not None
@@ -467,7 +445,6 @@ async def cb_rm(call: CallbackQuery):
         await repo.remove_from_collection(session, int(col_id), int(track_id), call.from_user.id)
     await show_tracks(call, int(col_id))
 
-# --- удалить трек из библиотеки совсем (с подтверждением, т.к. он пропадёт из всех коллекций)
 @dp.callback_query(F.data.startswith("delt:"))
 async def cb_delt(call: CallbackQuery):
     assert call.data is not None
@@ -485,7 +462,6 @@ async def cb_delt_ok(call: CallbackQuery):
         await repo.delete_track(session, int(track_id), call.from_user.id)  # сам чистит ссылки в коллекциях
     await show_tracks(call, int(col_id))
 
-# --- удаление коллекции (треки не затрагиваются)
 @dp.callback_query(F.data.startswith("delc:"))
 async def cb_delc(call: CallbackQuery):
     assert call.data is not None
@@ -501,14 +477,9 @@ async def cb_delc_ok(call: CallbackQuery):
     col_id = int(call.data.split(":")[1])
     async with SessionLocal() as session:
         col = await repo.get_collection(session, col_id, call.from_user.id)
-        kind = col.kind if col else "playlist"  # чтобы вернуться в нужный список
+        kind = col.kind if col else "playlist"
         await repo.delete_collection(session, col_id, call.from_user.id)
     await show_kinds(call, kind)
-
-# ---------------------------------------------------------------------------
-# НОВОЕ: кнопки исполнителей
-# Префиксы: ar - открыть, ars/arh - отправить/перемешать, are - переименовать, ard - удалить
-# ---------------------------------------------------------------------------
 
 @dp.callback_query(F.data == "artists")
 async def cb_artists(call: CallbackQuery):
@@ -531,7 +502,7 @@ async def cb_artist_send(call: CallbackQuery):
 @dp.callback_query(F.data.startswith("are:"))
 async def cb_artist_rename(call: CallbackQuery, state: FSMContext):
     assert call.data is not None
-    await state.set_state(EditCol.value)  # тот же режим ввода текста, что и для коллекций
+    await state.set_state(EditCol.value)
     await state.update_data(artist_id=int(call.data.split(":")[1]), field="aname")
     await render(call, "Напиши новое имя исполнителя (или /cancel для отмены).\n"
                        "Если такой исполнитель уже есть, их альбомы объединятся:")
@@ -552,19 +523,16 @@ async def cb_artist_del_ok(call: CallbackQuery):
         await repo.delete_artist(session, int(call.data.split(":")[1]), call.from_user.id)
     await show_artists(call)
 
-# НОВОЕ: меню команд (список, который появляется при вводе "/" и по кнопке "Меню")
 async def set_commands():
     await bot.set_my_commands([
-        BotCommand(command="start", description="Запустить бота"),
-        BotCommand(command="library", description="Библиотека: треки, альбомы, плейлисты"),
+        BotCommand(command="start", description="Главное меню: треки, альбомы, плейлисты"),
         BotCommand(command="new_album", description="Создать альбом"),
         BotCommand(command="new_playlist", description="Создать плейлист"),
-        BotCommand(command="cancel", description="Отменить текущее действие"),
-        BotCommand(command="help", description="Как пользоваться ботом"),
+        BotCommand(command="cancel", description="Отменить текущее действие")
     ])
 
 async def main():
-    await init_db()  # создаёт таблицы, если их ещё нет
+    await init_db()
     await set_commands()
     await dp.start_polling(bot)
 

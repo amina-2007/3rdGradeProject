@@ -1,4 +1,4 @@
-import asyncio  # НОВОЕ: для блокировки при создании исполнителей
+import asyncio
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -6,17 +6,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from models import Artist, Collection, CollectionTrack, Favorite, Track, User
 
-# Во всех функциях есть user_id: это защита, чтобы пользователь не мог открыть/изменить чужое
-# (id в кнопках можно подделать). Внешние ключи в SQLite по умолчанию не работают,
-# поэтому связанные строки (collection_tracks, favorites) чистим вручную.
-
-# НОВОЕ: если пачка треков в новый альбом обрабатывается параллельно, несколько хендлеров
-# одновременно захотят создать одного и того же исполнителя. Блокировка не даёт создать дубли.
 _artist_lock = asyncio.Lock()
 
-# ---------------------------------------------------------------------------
-# Пользователи
-# ---------------------------------------------------------------------------
+# юзеры
 
 async def upsert_user(session: AsyncSession, user_id: int, username: str | None) -> None:
     user = await session.get(User, user_id)
@@ -27,13 +19,10 @@ async def upsert_user(session: AsyncSession, user_id: int, username: str | None)
     try:
         await session.commit()
     except IntegrityError:
-        # если пачка файлов от нового пользователя обрабатывается параллельно,
-        # пользователя может успеть создать соседний хендлер - это не ошибка
         await session.rollback()
 
-# ---------------------------------------------------------------------------
+
 # Треки
-# ---------------------------------------------------------------------------
 
 async def add_track(
     session: AsyncSession,
@@ -49,7 +38,7 @@ async def add_track(
     )
     existing = result.scalars().first()
     if existing is not None:
-        return existing  # такой файл уже есть - новый не создаём
+        return existing
 
     track = Track(
         user_id=user_id,
@@ -76,6 +65,12 @@ async def get_track(session: AsyncSession, track_id: int, user_id: int) -> Track
     )
     return result.scalar_one_or_none()
 
+async def set_lyrics(session: AsyncSession, track_id: int, user_id: int, lyrics: str | None) -> None:
+    track = await get_track(session, track_id, user_id)
+    if track is not None:
+        track.lyrics = lyrics
+        await session.commit()
+
 async def delete_track(session: AsyncSession, track_id: int, user_id: int) -> bool:
     track = await get_track(session, track_id, user_id)
     if track is None:
@@ -86,9 +81,7 @@ async def delete_track(session: AsyncSession, track_id: int, user_id: int) -> bo
     await session.commit()
     return True
 
-# ---------------------------------------------------------------------------
-# Альбомы и плейлисты
-# ---------------------------------------------------------------------------
+# альбомы/плейлисты
 
 async def create_collection(session: AsyncSession, user_id: int, kind: str, name: str) -> Collection:
     col = Collection(user_id=user_id, kind=kind, name=name)
@@ -104,7 +97,6 @@ async def get_collection(session: AsyncSession, col_id: int, user_id: int) -> Co
     return result.scalar_one_or_none()
 
 async def list_collections(session: AsyncSession, user_id: int, kind: str) -> list[tuple[Collection, int]]:
-    """Коллекции одного вида вместе с количеством треков: [(коллекция, N), ...]."""
     result = await session.execute(
         select(Collection, func.count(CollectionTrack.track_id))
         .outerjoin(CollectionTrack, CollectionTrack.collection_id == Collection.id)
@@ -115,7 +107,6 @@ async def list_collections(session: AsyncSession, user_id: int, kind: str) -> li
     return [(c, n) for c, n in result.all()]
 
 async def collection_tracks(session: AsyncSession, col_id: int) -> list[Track]:
-    """Треки коллекции по порядку. Права на коллекцию проверяйте через get_collection заранее."""
     result = await session.execute(
         select(Track)
         .join(CollectionTrack, CollectionTrack.track_id == Track.id)
@@ -131,7 +122,6 @@ async def collection_size(session: AsyncSession, col_id: int) -> int:
     return result.scalar_one()
 
 async def add_to_collection(session: AsyncSession, col: Collection, track: Track) -> None:
-    """col должна быть получена в этой же session. Повторное добавление игнорируется."""
     if await session.get(CollectionTrack, (col.id, track.id)) is None:
         last = await session.execute(
             select(func.max(CollectionTrack.position)).where(CollectionTrack.collection_id == col.id)
@@ -139,17 +129,14 @@ async def add_to_collection(session: AsyncSession, col: Collection, track: Track
         session.add(CollectionTrack(collection_id=col.id, track_id=track.id, position=(last.scalar() or 0) + 1))
         await session.commit()
 
-    # ИЗМЕНЕНО: исполнитель альбома теперь отдельная сущность. Если у альбома его ещё нет,
-    # берём исполнителя первого трека, у которого он указан (находим существующего по имени или создаём).
     if col.kind == "album" and col.artist_id is None and track.performer:
-        await session.refresh(col)  # другой хендлер мог только что назначить исполнителя
+        await session.refresh(col)
         if col.artist_id is None:
             artist = await get_or_create_artist(session, col.user_id, track.performer)
             col.artist_id = artist.id
             await session.commit()
 
 async def remove_from_collection(session: AsyncSession, col_id: int, track_id: int, user_id: int) -> None:
-    """Убирает только ссылку; сам трек остаётся в библиотеке."""
     if await get_collection(session, col_id, user_id) is None:
         return
     await session.execute(
@@ -160,26 +147,21 @@ async def remove_from_collection(session: AsyncSession, col_id: int, track_id: i
     await session.commit()
 
 async def update_collection(session: AsyncSession, col_id: int, user_id: int, name: str) -> None:
-    """ИЗМЕНЕНО: теперь меняет только название (исполнитель меняется через set_album_artist)."""
     col = await get_collection(session, col_id, user_id)
     if col is not None:
         col.name = name
         await session.commit()
 
 async def delete_collection(session: AsyncSession, col_id: int, user_id: int) -> None:
-    """Удаляет коллекцию, треки остаются в библиотеке."""
     if await get_collection(session, col_id, user_id) is None:
         return
     await session.execute(delete(CollectionTrack).where(CollectionTrack.collection_id == col_id))
     await session.execute(delete(Collection).where(Collection.id == col_id))
     await session.commit()
 
-# ---------------------------------------------------------------------------
-# НОВОЕ: исполнители
-# ---------------------------------------------------------------------------
+# Аджасмент про исполнителей
 
 async def _find_artist(session: AsyncSession, user_id: int, name: str) -> Artist | None:
-    """Поиск по имени без учёта регистра. Сравниваем в Python: lower() в SQLite не знает кириллицу."""
     result = await session.execute(select(Artist).where(Artist.user_id == user_id))
     key = name.strip().casefold()
     return next((a for a in result.scalars().all() if a.name.casefold() == key), None)
@@ -202,7 +184,6 @@ async def get_artist(session: AsyncSession, artist_id: int, user_id: int) -> Art
     return result.scalar_one_or_none()
 
 async def list_artists(session: AsyncSession, user_id: int) -> list[tuple[Artist, int]]:
-    """Исполнители с числом альбомов: [(исполнитель, N), ...]. Исполнители без альбомов не показываются."""
     result = await session.execute(
         select(Artist, func.count(Collection.id))
         .join(Collection, Collection.artist_id == Artist.id)
@@ -219,7 +200,6 @@ async def artist_albums(session: AsyncSession, artist_id: int) -> list[Collectio
     return list(result.scalars().all())
 
 async def artist_tracks(session: AsyncSession, artist_id: int) -> list[Track]:
-    """Все треки всех альбомов исполнителя (альбом за альбомом, внутри - по порядку альбома)."""
     result = await session.execute(
         select(Track)
         .join(CollectionTrack, CollectionTrack.track_id == Track.id)
@@ -235,7 +215,6 @@ async def artist_tracks(session: AsyncSession, artist_id: int) -> list[Track]:
     return tracks
 
 async def set_album_artist(session: AsyncSession, col_id: int, user_id: int, name: str) -> None:
-    """Задаёт исполнителя альбому по имени (найдёт существующего или создаст). "-" или пусто - убрать."""
     col = await get_collection(session, col_id, user_id)
     if col is None or col.kind != "album":
         return
@@ -247,8 +226,6 @@ async def set_album_artist(session: AsyncSession, col_id: int, user_id: int, nam
     await session.commit()
 
 async def rename_artist(session: AsyncSession, artist_id: int, user_id: int, new_name: str) -> Artist | None:
-    """Переименовывает исполнителя. Если исполнитель с таким именем уже есть, альбомы
-    переносятся к нему, а этот удаляется (слияние дублей). Возвращает итогового исполнителя."""
     artist = await get_artist(session, artist_id, user_id)
     if artist is None:
         return None
@@ -268,7 +245,6 @@ async def rename_artist(session: AsyncSession, artist_id: int, user_id: int, new
     return artist
 
 async def delete_artist(session: AsyncSession, artist_id: int, user_id: int) -> None:
-    """Удаляет исполнителя; его альбомы остаются, просто без исполнителя."""
     if await get_artist(session, artist_id, user_id) is None:
         return
     await session.execute(
@@ -277,9 +253,7 @@ async def delete_artist(session: AsyncSession, artist_id: int, user_id: int) -> 
     await session.execute(delete(Artist).where(Artist.id == artist_id))
     await session.commit()
 
-# ---------------------------------------------------------------------------
-# Избранное (пока не используется в боте, оставлено как было)
-# ---------------------------------------------------------------------------
+# НЕДОПИЛКИ
 
 async def add_favorite(session: AsyncSession, user_id: int, track_id: int) -> None:
     exists = await session.get(Favorite, (user_id, track_id))
