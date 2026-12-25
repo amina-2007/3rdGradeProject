@@ -10,3 +10,8 @@ library.json
 
 .idea/
 .vscode/
+
+bot.db
+*.db
+*.db-journal
+.env
